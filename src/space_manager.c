@@ -922,6 +922,55 @@ enum space_op_error space_manager_move_space_to_display(struct space_manager *sm
     return SPACE_OP_ERROR_SCRIPTING_ADDITION;
 }
 
+static bool space_manager_post_modern_dock_swipe(int phase, float sign)
+{
+    // On macOS 27 the Dock only honors synthetic swipes that carry a raw IOHID
+    // payload, a companion gesture event, and the sign flipped by the natural
+    // scrolling preference. Ported from InstantSpaceSwitcher (MIT).
+    static int natural_scrolling = -1;
+    if (natural_scrolling < 0) {
+        Boolean valid = false;
+        Boolean natural = CFPreferencesGetAppBooleanValue(CFSTR("com.apple.swipescrolldirection"), kCFPreferencesAnyApplication, &valid);
+        natural_scrolling = (!valid || natural) ? 1 : 0;
+    }
+
+    double s = (sign > 0 ? -1.0 : 1.0) * (natural_scrolling ? 1.0 : -1.0);
+
+    CGEventRef ev = CGEventCreate(NULL);
+    if (!ev) return false;
+
+    CGEventSetIntegerValueField(ev, /* kCGSEventTypeField            */  55, /* kCGSEventDockControl       */ 30);
+    CGEventSetIntegerValueField(ev, /* kCGEventGestureHIDType        */ 110, /* kIOHIDEventTypeDockSwipe   */ 23);
+    CGEventSetIntegerValueField(ev, /* kCGEventGesturePhase         */ 132, phase);
+    CGEventSetIntegerValueField(ev, /* kCGEventGestureSwipeMotion   */ 123, /* kCGGestureMotionHorizontal */  1);
+    CGEventSetDoubleValueField(ev,  /* kCGEventGestureSwipeProgress */ 124, s * 0.000016);
+    CGEventSetIntegerValueField(ev, /* kCGEventGesturePhaseAlias    */ 134, phase);
+    CGEventSetDoubleValueField(ev,  /* kCGEventGestureZoomDeltaY    */ 138, 3.0);
+    CGEventSetDoubleValueField(ev,  /* kCGEventSourceUnixProcessIDAlias */ 169, (double) mach_absolute_time());
+    CGEventSetDoubleValueField(ev,  /* kCGEventGestureSwipePositionX */ 125, 0.1);
+    if (phase == /* kCGSGesturePhaseEnded */ 4) {
+        CGEventSetDoubleValueField(ev, /* kCGEventGestureSwipeVelocityX */ 129, s * 9999.0);
+    }
+
+    CGEventRef augmented = event_serialize_augment_dock_swipe_event(ev);
+    CFRelease(ev);
+    if (!augmented) return false;
+
+    // The Dock ignores a DockControl event without a companion gesture event.
+    CGEventRef companion = CGEventCreate(NULL);
+    if (!companion) {
+        CFRelease(augmented);
+        return false;
+    }
+    CGEventSetIntegerValueField(companion, 55, /* kCGSEventGesture */ 29);
+
+    CGEventPost(kCGSessionEventTap, augmented);
+    CGEventPost(kCGSessionEventTap, companion);
+    CFRelease(augmented);
+    CFRelease(companion);
+    return true;
+}
+
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 bool space_manager_focus_space_using_gesture(uint32_t new_did, uint64_t new_sid)
@@ -956,6 +1005,18 @@ bool space_manager_focus_space_using_gesture(uint32_t new_did, uint64_t new_sid)
     // Technique first observed in practice, and reverse-engineered from, BetterTouchTool.
     //
 
+    if (event_serialize_requires_event_augmentation()) {
+        float msign = (new_index - cur_index) > 0 ? 1.0 : -1.0;
+        for (int i = 0; i < count; ++i) {
+            // Began, Changed, Ended: macOS 27 needs the full sequence.
+            if (!space_manager_post_modern_dock_swipe(1, msign) ||
+                !space_manager_post_modern_dock_swipe(2, msign) ||
+                !space_manager_post_modern_dock_swipe(4, msign)) {
+                __atomic_store_n(&__pending_synthesized_gesture, false, __ATOMIC_RELEASE);
+                return false;
+            }
+        }
+    } else {
     CGEventRef event_dock_control = CGEventCreate(NULL);
     if (!event_dock_control) return false;
 
@@ -973,6 +1034,7 @@ bool space_manager_focus_space_using_gesture(uint32_t new_did, uint64_t new_sid)
         CGEventPost(kCGSessionEventTap, event_dock_control);
     }
     CFRelease(event_dock_control);
+    }
 
     if (focus_display) {
         display_manager_set_active_display_id(new_did);
